@@ -56,4 +56,20 @@ curl -sS --http2-prior-knowledge -X POST "http://localhost:18443/v1/build-report
   --data '{"item_id":"curl-item-1","status":"success"}' | python3 -m json.tool || true
 
 echo
+echo "== 8. 正常收件下单项入账失败：同批成功/失败逐项可区分（ledger_fail） =="
+# 内置 5 项中 build-002（第 2 项，原流号 3）被注入提交失败：
+# 预期 build-001/003/004/005 -> acknowledged(200)，build-002 ->
+# ledger_submit_failed（HTTP 500, committed=false, retryable=true），连接不断。
+curl -sS "$BASE/api/v1/relay/demo?budget_bytes=0&scenario=ledger_fail&fail_index=1" \
+  | python3 -c 'import sys,json; r=json.load(sys.stdin); print("counts=",r["status_counts"]); print([(i["item_id"],i["original_stream_id"],i["status"],(i.get("receipt") or {}).get("http_status")) for i in r["items"]]); assert r["status_counts"]["ledger_submit_failed"]==1; assert r["status_counts"]["acknowledged"]==4; assert r["old_connection"]["disconnect_reason"] is None'
+# 故障解除（复位注入）
+curl -sS -X POST "$OLD_ADMIN/admin/fault/reset" -H 'Content-Type: application/json' -d '{}' \
+  | python3 -c 'import sys,json; print("reset mode=", json.load(sys.stdin)["armed"]["mode"])'
+
+echo
+echo "== 9. 完整两步示例：/api/v1/relay/run 同批有成功有失败，复位后同 batch 重交 =="
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+python3 "$SCRIPT_DIR/ledger_fail_demo.py" --base "$BASE" --old-admin "$OLD_ADMIN"
+
+echo
 echo "全部示例请求完成。"

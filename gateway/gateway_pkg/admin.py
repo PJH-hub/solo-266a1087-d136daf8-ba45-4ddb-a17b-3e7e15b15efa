@@ -10,20 +10,31 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, Optional
+from typing import Any, Optional
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from .fault import FaultState
+from .fault import MODES, FaultState, normalize_mode
 from .ledger import Ledger
 
 
 class ArmRequest(BaseModel):
-    mode: Literal["normal", "hold_goaway", "disconnect"] = "normal"
+    # 用 str 接收，端点内 normalize_mode 兼容 ledger_commit_failed 等别名；
+    # 未知模式返回 400 而不是 422/500。
+    mode: str = "normal"
     goaway_last_stream_id: Optional[int] = Field(default=None, ge=0)
     drop_after_stream_id: Optional[int] = Field(default=None, ge=0)
+    # ledger_fail 目标选择（规范字段名）
+    ledger_fail_item_id: Optional[str] = Field(default=None, max_length=128)
+    ledger_fail_stream_id: Optional[int] = Field(default=None, ge=0)
+    ledger_fail_reason: Optional[str] = Field(default=None, max_length=200)
+    # 兼容别名 / 便捷下标：fail_index 为批次内 0 基 item 下标，
+    # 本系统客户端流号恒为 2*index+1，故换算为流号选择器。
+    fail_item_id: Optional[str] = Field(default=None, max_length=128)
+    fail_stream_id: Optional[int] = Field(default=None, ge=0)
+    fail_index: Optional[int] = Field(default=None, ge=0)
 
 
 def create_admin_app(ledger: Ledger, fault: FaultState, generation: str) -> FastAPI:
@@ -54,10 +65,27 @@ def create_admin_app(ledger: Ledger, fault: FaultState, generation: str) -> Fast
 
     @app.post("/admin/fault/arm", tags=["fault"])
     def arm_fault(req: ArmRequest) -> dict[str, Any]:
+        mode = normalize_mode(req.mode)
+        if mode not in MODES:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"unknown fault mode: {req.mode!r}; "
+                    f"supported canonical modes: {', '.join(MODES)}"
+                ),
+            )
+        item_id = req.ledger_fail_item_id or req.fail_item_id
+        stream_id = req.ledger_fail_stream_id or req.fail_stream_id
+        if stream_id is None and req.fail_index is not None:
+            # 与 relay/core.client_stream_id 同一约定：客户端流号 = 2*index+1。
+            stream_id = 2 * req.fail_index + 1
         cfg = fault.arm(
-            mode=req.mode,
+            mode=mode,
             goaway_last_stream_id=req.goaway_last_stream_id,
             drop_after_stream_id=req.drop_after_stream_id,
+            ledger_fail_item_id=item_id,
+            ledger_fail_stream_id=stream_id,
+            ledger_fail_reason=req.ledger_fail_reason,
         )
         return {"ok": True, "generation": generation, "armed": cfg}
 

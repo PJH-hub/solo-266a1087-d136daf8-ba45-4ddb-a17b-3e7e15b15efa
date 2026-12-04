@@ -11,16 +11,19 @@ from typing import Any
 from .admin_client import AdminAPIError, admin_post
 from .core import (
     MAX_INITIAL_BATCH_BYTES,
+    REASON_LEDGER_UNCOMMITTED,
     REASON_RECEIPT,
     STATUS_ACKNOWLEDGED,
     STATUS_BUDGET_DEFERRED,
     STATUS_LABELS_ZH,
+    STATUS_LEDGER_FAILED,
     STATUS_PENDING,
     STATUS_RESEND_FAILED,
     STATUS_RESENT,
     build_arm_payload,
     classify_unconfirmed,
     client_stream_id,
+    detect_uncommitted_failure,
     pack_by_budget,
     utf8_bytes,
     validate_initial_batch,
@@ -95,10 +98,12 @@ def run_relay(req: RelayRequest) -> dict[str, Any]:
             f"首批正文合计 {initial_bytes} > {MAX_INITIAL_BATCH_BYTES}"
         )
 
-    # ---- 1. 编排旧网关故障（扣回执+GOAWAY / 直接断开 / 正常）----
+    # ---- 1. 编排旧网关故障（扣回执+GOAWAY / 直接断开 / 正常 / 单项入账失败）----
     arm_info: dict[str, Any] | None = None
     if req.arm_old_gateway:
-        arm_payload = build_arm_payload(req.scenario, len(req.items))
+        arm_payload = build_arm_payload(
+            req.scenario, len(req.items), items=req.items
+        )
         try:
             arm_info = admin_post(old_admin, "/admin/fault/arm", arm_payload)
         except AdminAPIError as exc:
@@ -136,7 +141,7 @@ def run_relay(req: RelayRequest) -> dict[str, Any]:
         body_bytes = utf8_bytes(item.body)
         rec = old_outcome.receipts.get(sid)
         receipt_obj = _extract_receipt(rec)
-        has_receipt = bool(
+        has_success_receipt = bool(
             rec is not None
             and rec.status is not None
             and 200 <= rec.status < 300
@@ -155,10 +160,11 @@ def run_relay(req: RelayRequest) -> dict[str, Any]:
             "resend": None,
             "defer_reason": None,
             "error": None,
+            "retryable": False,
             "_eligible": False,
             "_body": item.body.encode("utf-8"),
         }
-        if has_receipt:
+        if has_success_receipt:
             confirmed_sids.add(sid)
             entry["status"] = STATUS_ACKNOWLEDGED
             entry["status_zh"] = STATUS_LABELS_ZH[STATUS_ACKNOWLEDGED]
@@ -167,18 +173,39 @@ def run_relay(req: RelayRequest) -> dict[str, Any]:
                 "http_status": rec.status,
                 "body": receipt_obj,
             }
+            items_out.append(entry)
+            continue
+
+        # 3a. 网关在该流上回了“明确未入账”的失败回执（HTTP 5xx +
+        #     committed=false）：提交已确定失败、账中无记录，属可重试的
+        #     入账失败——与“连接中断、根本没有回执”的待核对严格区分。
+        commit_failure = detect_uncommitted_failure(rec, receipt_obj)
+        if commit_failure is not None:
+            entry["status"] = STATUS_LEDGER_FAILED
+            entry["status_zh"] = STATUS_LABELS_ZH[STATUS_LEDGER_FAILED]
+            entry["classification_reason"] = REASON_LEDGER_UNCOMMITTED
+            entry["retryable"] = commit_failure["retryable"]
+            entry["error"] = commit_failure["error"]
+            entry["receipt"] = {
+                "http_status": commit_failure["http_status"],
+                "body": commit_failure["body"],
+            }
+            items_out.append(entry)
+            continue
+
+        # 3b. 没有成功回执、也没有明确未入账回执：按 GOAWAY / 断连规则判定
+        #     可否走预算补送，否则列待核对（旧网关可能已入账）。
+        resendable, reason = classify_unconfirmed(
+            sid, old_outcome.goaway_last_stream_id
+        )
+        entry["classification_reason"] = reason
+        if resendable:
+            # 流号 > GOAWAY 最后流号：协议上旧网关未处理，可安全补送；
+            # 能否实际送出还要看调用方预算。
+            entry["_eligible"] = True
         else:
-            resendable, reason = classify_unconfirmed(
-                sid, old_outcome.goaway_last_stream_id
-            )
-            entry["classification_reason"] = reason
-            if resendable:
-                # 流号 > GOAWAY 最后流号：协议上旧网关未处理，可安全补送；
-                # 能否实际送出还要看调用方预算。
-                entry["_eligible"] = True
-            else:
-                entry["status"] = STATUS_PENDING
-                entry["status_zh"] = STATUS_LABELS_ZH[STATUS_PENDING]
+            entry["status"] = STATUS_PENDING
+            entry["status_zh"] = STATUS_LABELS_ZH[STATUS_PENDING]
         items_out.append(entry)
 
     # ---- 4. 调用方正文预算装箱（仅对可安全补送项）----
@@ -298,6 +325,7 @@ def run_relay(req: RelayRequest) -> dict[str, Any]:
     status_counts = {
         STATUS_ACKNOWLEDGED: 0,
         STATUS_PENDING: 0,
+        STATUS_LEDGER_FAILED: 0,
         STATUS_RESENT: 0,
         STATUS_BUDGET_DEFERRED: 0,
         STATUS_RESEND_FAILED: 0,
@@ -326,8 +354,33 @@ def run_relay(req: RelayRequest) -> dict[str, Any]:
         for e in items_out
         if e["status"] == STATUS_PENDING
     ]
+    # 网关明确回执“未入账”的项：账中确定无记录，故障解除后可按原
+    # batch_id/item_id 直接重交（不会与已提交记录重复）。
+    retryable_failures = [
+        {
+            "item_id": e["item_id"],
+            "index": e["index"],
+            "original_stream_id": e["original_stream_id"],
+            "body_bytes": e["body_bytes"],
+            "reason": e["classification_reason"],
+            "receipt_http_status": e["receipt"]["http_status"] if e["receipt"] else None,
+            "retryable": bool(e.get("retryable", True)),
+            "error": e["error"],
+        }
+        for e in items_out
+        if e["status"] == STATUS_LEDGER_FAILED
+    ]
 
     next_actions: list[str] = []
+    if retryable_failures:
+        ids = ", ".join(f["item_id"] for f in retryable_failures)
+        next_actions.append(
+            f"存在网关明确未入账的可重试项（{ids}）：这些流收到 committed=false "
+            "回执且账本无记录；解除故障（POST "
+            f"{old_admin}/admin/fault/reset 或恢复 SQLite 锁/磁盘）后，用相同 "
+            "batch_id/item_id 重新 POST /api/v1/relay/run（arm_old_gateway=false "
+            "或先复位故障）即可安全重交，不会重复入账。"
+        )
     if pending_check:
         next_actions.append(
             "存在待核对项：不要自动补送；请用 "
@@ -373,6 +426,7 @@ def run_relay(req: RelayRequest) -> dict[str, Any]:
         "items": public_items,
         "status_counts": status_counts,
         "pending_verification": pending_check,
+        "retryable_failures": retryable_failures,
         "deferred_for_ci": deferred_for_ci,
         "next_actions": next_actions,
     }
@@ -388,6 +442,7 @@ def _public_item(e: dict[str, Any]) -> dict[str, Any]:
         "status": e["status"],
         "status_zh": e["status_zh"],
         "classification_reason": e["classification_reason"],
+        "retryable": bool(e.get("retryable", False)),
         "receipt": e["receipt"],
         "resend": e["resend"],
         "defer_reason": e["defer_reason"],

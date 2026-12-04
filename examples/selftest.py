@@ -151,9 +151,10 @@ def main() -> int:
               f"got {r['resend_body_bytes']}")
         check("A 预算剩余 300", r["budget"]["remaining_bytes"] == 300,
               str(r["budget"]))
-        check("A 状态计数 0/3/1/1/0",
+        check("A 状态计数 0/3/0/1/1/0",
               r["status_counts"] == {
                   "acknowledged": 0, "pending_verification": 3,
+                  "ledger_submit_failed": 0,
                   "resent": 1, "budget_deferred": 1, "resend_failed": 0},
               str(r["status_counts"]))
         check("A deferred_for_ci 仅 build-005",
@@ -342,6 +343,122 @@ def main() -> int:
     st, new_stats = http("GET", f"{args.new_admin}/admin/ledger/stats")
     check("G new stats 200 且有入账", st == 200 and new_stats.get("total_entries", 0) > 0,
           str(new_stats)[:300])
+
+    # ------------------------------------------------------------------ #
+    # H. ledger_fail：同批有成功也有入账失败；失败流收到明确未入账回执、
+    #    连接不断、其他流照常回执；账本无携带；复位后同 batch 重交成功。
+    # ------------------------------------------------------------------ #
+    print("[H] ledger_fail：单项提交失败隔离 + 明确未入账回执 + 故障解除重交")
+    batch_h = f"selftest-H-{uuid.uuid4().hex[:8]}"
+    h_items = [
+        {"item_id": "h-a", "body": "A" * 256},
+        {"item_id": "h-bad", "body": "B" * 420},
+        {"item_id": "h-c", "body": "C" * 640},
+        {"item_id": "h-d", "body": "D" * 300},
+    ]
+    status, rh = http(
+        "POST", f"{args.api_base}/api/v1/relay/run",
+        {
+            "batch_id": batch_h,
+            "budget_bytes": 0,
+            "arm_old_gateway": True,
+            "scenario": {"mode": "ledger_fail", "fail_index": 1},
+            "items": h_items,
+        },
+        timeout=60,
+    )
+    check("H1 首批 ledger_fail HTTP 200", status == 200,
+          f"status={status} body={json.dumps(rh, ensure_ascii=False)[:400]}")
+    if status == 200:
+        mh = item_map(rh)
+        check("H2 计数 3 acknowledged / 1 ledger_submit_failed / 0 pending",
+              rh["status_counts"] == {
+                  "acknowledged": 3, "pending_verification": 0,
+                  "ledger_submit_failed": 1, "resent": 0,
+                  "budget_deferred": 0, "resend_failed": 0},
+              str(rh["status_counts"]))
+        check("H3 成功项 h-a/h-c/h-d 均 200 且有 ledger_id（流 1/5/7）",
+              all(mh[i]["status"] == "acknowledged"
+                  and mh[i]["receipt"]["http_status"] == 200
+                  and isinstance(mh[i]["receipt"]["body"].get("ledger_id"), int)
+                  for i in ("h-a", "h-c", "h-d"))
+              and [mh[i]["original_stream_id"] for i in ("h-a", "h-c", "h-d")] == [1, 5, 7],
+              json.dumps({k: mh[k]["status"] for k in mh}, ensure_ascii=False))
+        bad = mh["h-bad"]
+        check("H4 失败项 h-bad(流3) -> ledger_submit_failed 且 retryable=true",
+              bad["original_stream_id"] == 3
+              and bad["status"] == "ledger_submit_failed"
+              and bad["retryable"] is True
+              and bad["classification_reason"]
+              == "gateway_explicit_uncommitted_receipt",
+              json.dumps(bad, ensure_ascii=False)[:500])
+        rb = bad.get("receipt") or {}
+        rbody = rb.get("body") or {}
+        check("H5 失败流收到 HTTP 500 明确未入账回执(committed=false)",
+              rb.get("http_status") == 500
+              and rbody.get("committed") is False
+              and rbody.get("ledger_status") == "commit_failed"
+              and rbody.get("error_code") == "LEDGER_COMMIT_FAILED"
+              and rbody.get("retryable") is True,
+              json.dumps(rb, ensure_ascii=False)[:500])
+        och = rh["old_connection"]
+        check("H6 同一连接未断开（无 GOAWAY / disconnect_reason=null）",
+              och["goaway_received"] is False
+              and och["goaway_last_stream_id"] is None
+              and och["disconnect_reason"] is None
+              and och["receipted_stream_ids"] == [1, 5, 7],
+              json.dumps(och, ensure_ascii=False))
+        check("H7 retryable_failures 仅 h-bad；pending_verification 为空（两类可区分）",
+              [f["item_id"] for f in rh["retryable_failures"]] == ["h-bad"]
+              and rh["pending_verification"] == [],
+              json.dumps({"rf": rh["retryable_failures"],
+                          "pv": rh["pending_verification"]}, ensure_ascii=False))
+
+        rows_h1 = ledger(args.old_admin, batch_h)
+        check("H8 旧账首轮恰 3 笔已提交（h-a/h-c/h-d），失败项无残留",
+              len(rows_h1) == 3
+              and sorted(e["item_id"] for e in rows_h1) == ["h-a", "h-c", "h-d"]
+              and all(e["receipt_sent"] == 1 for e in rows_h1),
+              json.dumps([(e["id"], e["item_id"], e["stream_id"]) for e in rows_h1]))
+        check("H9 后续成功写入未携带失败项（各行正文字节独立）",
+              {e["item_id"]: e["body_bytes"] for e in rows_h1} ==
+              {"h-a": 256, "h-c": 640, "h-d": 300},
+              json.dumps([(e["item_id"], e["body_bytes"]) for e in rows_h1]))
+
+        # 故障解除（管理端复位）
+        rst, reset_body = http("POST", f"{args.old_admin}/admin/fault/reset", {})
+        check("H10 旧网关故障复位 mode=normal",
+              rst == 200 and reset_body.get("armed", {}).get("mode") == "normal",
+              f"status={rst} body={reset_body}")
+
+        # 相同 batch_id/item_id/正文重交失败项，不再武装故障
+        st2, rh2 = http(
+            "POST", f"{args.api_base}/api/v1/relay/run",
+            {
+                "batch_id": batch_h,
+                "budget_bytes": 0,
+                "arm_old_gateway": False,
+                "scenario": {"mode": "normal"},
+                "items": [{"item_id": "h-bad", "body": "B" * 420}],
+            },
+            timeout=60,
+        )
+        check("H11 故障解除后重交 h-bad HTTP 200 且 acknowledged",
+              st2 == 200 and rh2.get("items", [{}])[0].get("status") == "acknowledged"
+              and rh2["items"][0]["receipt"]["http_status"] == 200
+              and isinstance(rh2["items"][0]["receipt"]["body"].get("ledger_id"), int),
+              f"status={st2} body={json.dumps(rh2, ensure_ascii=False)[:400]}")
+
+        rows_h2 = ledger(args.old_admin, batch_h)
+        counts_h: dict[str, int] = {}
+        for e in rows_h2:
+            counts_h[e["item_id"]] = counts_h.get(e["item_id"], 0) + 1
+        check("H12 重交后该批次 4 笔、每个 item 恰好一行（无重复/无携带）",
+              len(rows_h2) == 4
+              and all(counts_h.get(i) == 1 for i in ("h-a", "h-bad", "h-c", "h-d"))
+              and all(e["receipt_sent"] == 1 for e in rows_h2),
+              json.dumps([(e["id"], e["item_id"], e["stream_id"], e["receipt_sent"])
+                          for e in rows_h2]))
 
     print("\n" + "=" * 70)
     print(f"自测结果: {PASS} 通过, {FAIL} 失败")

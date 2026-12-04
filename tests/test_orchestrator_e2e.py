@@ -56,6 +56,7 @@ def test_hold_goaway_budget_split(stack):
     assert r["status_counts"] == {
         "acknowledged": 0,
         "pending_verification": 3,
+        "ledger_submit_failed": 0,
         "resent": 1,
         "budget_deferred": 1,
         "resend_failed": 0,

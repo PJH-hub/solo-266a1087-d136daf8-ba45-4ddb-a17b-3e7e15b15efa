@@ -8,6 +8,10 @@
   python3 examples/demo.py --budget 4096        # 预算充足，两个可补送项都送出
   python3 examples/demo.py --scenario disconnect # 旧网关直接断开、无 GOAWAY
   python3 examples/demo.py --scenario normal     # 旧网关正常，全部有回执
+  python3 examples/demo.py --scenario ledger_fail # 同批一项入账失败（明确未入账回执）
+
+  完整的“失败 -> 复位 -> 同 batch 重交”两步演示见：
+  python3 examples/ledger_fail_demo.py
 
 仅使用 Python 标准库，直接 `python3 examples/demo.py` 即可（无需安装依赖）。
 """
@@ -43,16 +47,19 @@ def main() -> int:
     ap.add_argument("--new-admin", default="http://localhost:18445", help="新网关管理 API")
     ap.add_argument("--budget", type=int, default=1200, help="补送正文字节预算")
     ap.add_argument("--scenario",
-        choices=["hold_goaway", "disconnect", "normal"],
+        choices=["hold_goaway", "disconnect", "normal", "ledger_fail"],
         default="hold_goaway",
     )
+    ap.add_argument("--fail-index", type=int, default=1,
+                    help="ledger_fail 场景：注入入账失败的 item 下标（0 基）")
     ap.add_argument("--json", action="store_true", help="只输出原始 JSON 响应")
     args = ap.parse_args()
 
-    print_line("=")
-    print(f"调用联调 API: {args.base}/api/v1/relay/demo")
-    print(f"场景={args.scenario}  补送预算={args.budget} 字节")
-    print_line("=")
+    if not args.json:
+        print_line("=")
+        print(f"调用联调 API: {args.base}/api/v1/relay/demo")
+        print(f"场景={args.scenario}  补送预算={args.budget} 字节")
+        print_line("=")
 
     query = urllib.parse.urlencode(
         {
@@ -60,6 +67,7 @@ def main() -> int:
             "scenario": args.scenario,
             "goaway_last_index": 2,
             "drop_after_index": 1,
+            "fail_index": args.fail_index,
         }
     )
     try:
@@ -93,13 +101,20 @@ def main() -> int:
     for it in result["items"]:
         extra = ""
         if it["receipt"]:
-            extra = f" 回执HTTP {it['receipt']['http_status']} ledger={it['receipt']['body'].get('ledger_id') if isinstance(it['receipt']['body'], dict) else '?'}"
+            rbody = it["receipt"]["body"] if isinstance(it["receipt"]["body"], dict) else {}
+            if rbody.get("committed") is False:
+                extra = (f" 未入账回执HTTP {it['receipt']['http_status']} "
+                         f"code={rbody.get('error_code')} retryable={rbody.get('retryable')}")
+            else:
+                extra = f" 回执HTTP {it['receipt']['http_status']} ledger={rbody.get('ledger_id', '?')}"
         if it["resend"]:
             extra = f" 补送流号={it['resend']['stream_id']} 新ledger={it['resend']['receipt'].get('ledger_id') if isinstance(it['resend']['receipt'], dict) else '?'} (HTTP {it['resend']['receipt_http_status']})"
         if it["defer_reason"]:
             extra = f" 剩余预算检查点={it.get('remaining_budget_at_check')} B"
-        if it["error"]:
+        if it["error"] and it["status"] != "ledger_submit_failed":
             extra = f" 错误={it['error']}"
+        elif it["error"]:
+            extra += f" 错误={it['error'][:120]}"
         print(
             f"{it['item_id']:<12}{it['original_stream_id']:>6}{it['body_bytes']:>8}  "
             f"[{it['status']}] {it['status_zh']} ({it['classification_reason']}){extra}"
@@ -107,6 +122,11 @@ def main() -> int:
 
     print_line("-")
     print("状态统计:", json.dumps(result["status_counts"], ensure_ascii=False))
+    if result.get("retryable_failures"):
+        print("可重试的入账失败清单（网关明确未入账，故障解除后同 batch/item 重交）:")
+        for f in result["retryable_failures"]:
+            print(f"  - {f['item_id']} 原流号={f['original_stream_id']} {f['body_bytes']}B "
+                  f"HTTP={f['receipt_http_status']} 原因={f['reason']}")
     if result["pending_verification"]:
         print("待核对清单:")
         for p in result["pending_verification"]:

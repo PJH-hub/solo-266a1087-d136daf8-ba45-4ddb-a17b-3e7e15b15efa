@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from relay_pkg.core import (
     build_arm_payload,
     classify_unconfirmed,
     client_stream_id,
+    detect_uncommitted_failure,
     pack_by_budget,
     validate_initial_batch,
 )
@@ -143,3 +146,82 @@ def test_arm_payload_index_out_of_range():
         build_arm_payload(
             ScenarioSpec(mode="hold_goaway", goaway_last_index=9), n_items=5
         )
+
+
+# ---------------------------------------------------------------------- #
+# ledger_fail 场景：武装参数翻译 + 明确未入账回执识别
+# ---------------------------------------------------------------------- #
+def test_arm_payload_ledger_fail_default_second_item():
+    items = [ItemIn(item_id=f"b{i}", body="x") for i in range(5)]
+    p = build_arm_payload(ScenarioSpec(mode="ledger_fail"), n_items=5, items=items)
+    # 默认 fail_index=1 -> 第 2 项 b1 -> 流号 3
+    assert p == {
+        "mode": "ledger_fail",
+        "ledger_fail_item_id": "b1",
+        "ledger_fail_stream_id": 3,
+    }
+
+
+def test_arm_payload_ledger_fail_explicit_index_and_items():
+    items = [ItemIn(item_id=f"b{i}", body="x") for i in range(4)]
+    p = build_arm_payload(
+        ScenarioSpec(mode="ledger_fail", fail_index=2), n_items=4, items=items
+    )
+    assert p["ledger_fail_item_id"] == "b2"
+    assert p["ledger_fail_stream_id"] == 5
+
+
+def test_arm_payload_ledger_fail_explicit_item_id_wins():
+    p = build_arm_payload(
+        ScenarioSpec(mode="ledger_fail", fail_item_id="special-build", fail_index=0),
+        n_items=3,
+        items=[ItemIn(item_id="a", body="x"), ItemIn(item_id="b", body="x")],
+    )
+    assert p["ledger_fail_item_id"] == "special-build"
+    assert p["ledger_fail_stream_id"] == 1  # 仍按 fail_index 给流号选择器
+
+
+def test_arm_payload_ledger_fail_index_out_of_range():
+    with pytest.raises(ValueError):
+        build_arm_payload(
+            ScenarioSpec(mode="ledger_fail", fail_index=9),
+            n_items=3,
+            items=[ItemIn(item_id="a", body="x")],
+        )
+
+
+def _receipt(status: int | None, ended: bool = True):
+    return SimpleNamespace(status=status, ended=ended)
+
+
+def test_detect_uncommitted_failure_structured_500():
+    rec = _receipt(500)
+    body = {
+        "ok": False,
+        "committed": False,
+        "ledger_status": "commit_failed",
+        "error_code": "LEDGER_COMMIT_FAILED",
+        "retryable": True,
+        "attempts": 3,
+        "error": "database is locked",
+    }
+    info = detect_uncommitted_failure(rec, body)
+    assert info is not None
+    assert info["http_status"] == 500
+    assert info["retryable"] is True
+    assert info["attempts"] == 3
+    assert "locked" in info["error"]
+
+
+def test_detect_uncommitted_failure_accepts_marker_variants():
+    # 只有 committed=false 标记也应识别
+    info = detect_uncommitted_failure(_receipt(503), {"committed": False, "retryable": True})
+    assert info is not None and info["http_status"] == 503
+    # 2xx 即使 body 异常也不算失败
+    assert detect_uncommitted_failure(_receipt(200), {"committed": False}) is None
+    # 没有结束的响应不算完整回执（走无回执/待核对路径）
+    assert detect_uncommitted_failure(_receipt(500, ended=False), {"committed": False}) is None
+    # 普通 500 但无未入账标记 -> 不按“明确未入账”分类
+    assert detect_uncommitted_failure(_receipt(500), {"detail": "boom"}) is None
+    # 完全没有回执
+    assert detect_uncommitted_failure(None, None) is None

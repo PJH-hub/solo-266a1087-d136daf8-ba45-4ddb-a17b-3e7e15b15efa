@@ -62,6 +62,9 @@ def build_demo_request(demo: DemoRequest) -> RelayRequest:
         drop_after_index=demo.drop_after_index
         if demo.scenario == "disconnect"
         else None,
+        fail_index=demo.fail_index
+        if demo.scenario == "ledger_fail"
+        else None,
     )
     return RelayRequest(
         batch_id=demo.batch_id

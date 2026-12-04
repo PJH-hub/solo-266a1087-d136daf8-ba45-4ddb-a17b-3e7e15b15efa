@@ -22,11 +22,12 @@ class ItemIn(BaseModel):
 class ScenarioSpec(BaseModel):
     """对旧网关的故障编排。run 接口会先调用旧网关管理接口 arm。"""
 
-    mode: Literal["hold_goaway", "disconnect", "normal"] = Field(
+    mode: Literal["hold_goaway", "disconnect", "normal", "ledger_fail"] = Field(
         default="hold_goaway",
         description=(
             "hold_goaway=扣回执后发 GOAWAY 再断连；disconnect=直接断开无 GOAWAY；"
-            "normal=旧网关正常收件（用于对照）"
+            "normal=旧网关正常收件（用于对照）；ledger_fail=连接不断，仅指定项"
+            "入账提交失败并回明确未入账回执（可重试）"
         ),
     )
     goaway_last_index: Optional[int] = Field(
@@ -38,6 +39,16 @@ class ScenarioSpec(BaseModel):
         default=None,
         ge=0,
         description="disconnect：受理到第几个 item（0 基）后直接断开；默认第 2 个",
+    )
+    fail_index: Optional[int] = Field(
+        default=1,
+        ge=0,
+        description="ledger_fail：第几个 item（0 基）的入账提交被注入失败；默认第 2 个",
+    )
+    fail_item_id: Optional[str] = Field(
+        default=None,
+        max_length=128,
+        description="ledger_fail：直接按 item_id 指定失败项；给出时优先于 fail_index",
     )
 
 
@@ -71,7 +82,8 @@ class RelayRequest(BaseModel):
 
 class DemoRequest(BaseModel):
     budget_bytes: int = Field(default=1200, ge=0, le=10 * 1024 * 1024)
-    scenario: Literal["hold_goaway", "disconnect", "normal"] = "hold_goaway"
+    scenario: Literal["hold_goaway", "disconnect", "normal", "ledger_fail"] = "hold_goaway"
     goaway_last_index: Optional[int] = 2
     drop_after_index: Optional[int] = 1
+    fail_index: Optional[int] = 1
     batch_id: Optional[str] = None

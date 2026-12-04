@@ -80,19 +80,21 @@ def relay_demo_get(
     scenario: str = Query(default="hold_goaway"),
     goaway_last_index: Optional[int] = Query(default=2, ge=0),
     drop_after_index: Optional[int] = Query(default=1, ge=0),
+    fail_index: Optional[int] = Query(default=1, ge=0),
     batch_id: Optional[str] = Query(default=None),
 ) -> dict:
     """GET 版演示，浏览器/curl 直接访问即可复现。"""
-    if scenario not in ("hold_goaway", "disconnect", "normal"):
+    if scenario not in ("hold_goaway", "disconnect", "normal", "ledger_fail"):
         raise HTTPException(
             status_code=400,
-            detail="scenario 必须是 hold_goaway | disconnect | normal",
+            detail="scenario 必须是 hold_goaway | disconnect | normal | ledger_fail",
         )
     demo = DemoRequest(
         budget_bytes=budget_bytes,
         scenario=scenario,  # type: ignore[arg-type]
         goaway_last_index=goaway_last_index,
         drop_after_index=drop_after_index,
+        fail_index=fail_index,
         batch_id=batch_id,
     )
     return _run(build_demo_request(demo))

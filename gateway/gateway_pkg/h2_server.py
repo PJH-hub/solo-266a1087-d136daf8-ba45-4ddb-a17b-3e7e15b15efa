@@ -23,13 +23,17 @@ from h2.config import H2Configuration
 from h2.connection import H2Connection
 
 from .fault import FaultState
-from .ledger import Ledger
+from .ledger import Ledger, LedgerCommitError
 
 log = logging.getLogger("gateway.h2")
 
 REPORT_PATH = "/v1/build-reports"
 # 本地联调响应都很小；读取空闲超时仅用于兜底，正常流程客户端会主动关闭。
 READ_TIMEOUT_SECONDS = 30.0
+
+# 入账最终失败时给该流的 HTTP 状态：500 表示服务端未能完成提交，
+# 响应体里 committed=false / retryable=true 是稳定契约，CI 可据此重试。
+UNCOMMITTED_STATUS = 500
 
 
 class H2IngestServer:
@@ -133,14 +137,31 @@ class H2IngestServer:
 
                 action: str | None = None
                 for event in events:
-                    action = self._handle_event(event, conn, stream_states, sock)
+                    try:
+                        action = self._handle_event(
+                            event, conn, stream_states, sock
+                        )
+                    except Exception as exc:  # noqa: BLE001 - 单流异常不得拖垮连接
+                        # _complete_stream 已对入账失败给出明确回执；走到这里
+                        # 说明是帧处理/发送层的意外错误。记录后继续驱动同连接
+                        # 上的其他流，而不是让连接线程退出、全连接断开。
+                        log.exception(
+                            "conn %s event handling failed (stream isolated): %r",
+                            addr,
+                            exc,
+                        )
+                        action = None
                     if action is not None:
                         break
 
                 if action == "close-hard":
                     # 立即断连，不再刷任何帧（模拟网关直接断开）。
                     break
-                self._flush(conn, sock)
+                try:
+                    self._flush(conn, sock)
+                except OSError as exc:
+                    log.info("conn %s flush failed, closing: %r", addr, exc)
+                    break
                 if action == "close-goaway":
                     break
         finally:
@@ -215,19 +236,70 @@ class H2IngestServer:
         fault = self.fault.get()
         mode = fault["mode"]
 
-        # 关键：网关每受理一项就入账一笔。回执是否发出不影响入账。
-        entry = self.ledger.record(
-            batch_id=batch_id,
-            item_id=item_id,
-            stream_id=stream_id,
-            body=body,
-            mode=mode,
-            detail={
-                "path": path,
-                "content_type": headers.get("content-type"),
-                "x_resend_of_stream": headers.get("x-resend-of-stream"),
-            },
+        # ledger_fail 模式下，仅命中目标的那一笔注入提交失败；其余流正常入账。
+        inject_commit_failure = (
+            mode == "ledger_fail"
+            and self.fault.matches_ledger_fail(item_id=item_id, stream_id=stream_id)
         )
+
+        # 关键：网关每受理一项就独立入账一笔。回执是否发出不影响入账；
+        # 任何提交失败都被限制在本流内，绝不让异常冒泡杀死整条连接线程。
+        try:
+            entry = self.ledger.record(
+                batch_id=batch_id,
+                item_id=item_id,
+                stream_id=stream_id,
+                body=body,
+                mode=mode,
+                detail={
+                    "path": path,
+                    "content_type": headers.get("content-type"),
+                    "x_resend_of_stream": headers.get("x-resend-of-stream"),
+                    "commit_fault_injected": inject_commit_failure,
+                },
+                inject_commit_lock_failure=inject_commit_failure,
+            )
+        except LedgerCommitError as exc:
+            log.warning(
+                "stream %s item=%s ledger commit failed (isolated): %s",
+                stream_id,
+                item_id,
+                exc,
+            )
+            return self._send_uncommitted_receipt(
+                conn,
+                sock,
+                stream_id,
+                batch_id=batch_id,
+                item_id=item_id,
+                body_bytes=len(body),
+                error=exc,
+            )
+        except Exception as exc:  # noqa: BLE001 - 兜底：任何入账异常都给本流回执
+            log.exception(
+                "stream %s item=%s unexpected ledger error (isolated): %r",
+                stream_id,
+                item_id,
+                exc,
+            )
+            try:
+                return self._send_uncommitted_receipt(
+                    conn,
+                    sock,
+                    stream_id,
+                    batch_id=batch_id,
+                    item_id=item_id,
+                    body_bytes=len(body),
+                    error=LedgerCommitError(
+                        f"unexpected ledger error: {exc!r}",
+                        attempts=1,
+                        retryable=True,
+                        cause=exc,
+                    ),
+                )
+            except OSError:
+                return "close-hard"
+
         log.info(
             "ledger entry id=%s gen=%s batch=%s item=%s stream=%s bytes=%s mode=%s",
             entry["id"],
@@ -239,10 +311,14 @@ class H2IngestServer:
             mode,
         )
 
-        if mode == "normal":
+        if mode in ("normal", "ledger_fail"):
+            # 提交成功（ledger_fail 下未命中注入目标的流也走这里）：
+            # 按本笔自己的入账结果回 200 回执。
             receipt = {
                 "ok": True,
                 "accepted": True,
+                "committed": True,
+                "ledger_status": "committed",
                 "ledger_id": entry["id"],
                 "generation": self.ledger.generation,
                 "batch_id": batch_id,
@@ -250,8 +326,24 @@ class H2IngestServer:
                 "stream_id": stream_id,
                 "body_bytes": entry["body_bytes"],
             }
-            self._send_json(conn, sock, stream_id, 200, receipt)
-            self.ledger.mark_receipt_sent(entry["id"])
+            self._send_json(
+                conn,
+                sock,
+                stream_id,
+                200,
+                receipt,
+                extra_headers=[("x-ledger-committed", "1")],
+            )
+            # 回执已发出；receipt_sent 标记是诊断字段，其写入失败不应影响
+            # 已经成功的入账与回执（账本行已提交，可查）。
+            try:
+                self.ledger.mark_receipt_sent(entry["id"])
+            except LedgerCommitError as exc:
+                log.warning(
+                    "mark receipt_sent for ledger id=%s failed: %s",
+                    entry["id"],
+                    exc,
+                )
             return None
 
         if mode == "hold_goaway":
@@ -278,6 +370,65 @@ class H2IngestServer:
                 log.info("hard disconnect after stream %s (no GOAWAY)", stream_id)
                 return "close-hard"
 
+        return None
+
+    def _send_uncommitted_receipt(
+        self,
+        conn: H2Connection,
+        sock: socket.socket,
+        stream_id: int,
+        *,
+        batch_id: str,
+        item_id: str,
+        body_bytes: int,
+        error: LedgerCommitError,
+    ) -> str | None:
+        """给提交失败的那一条流回明确的“未入账”回执（HTTP 500）。
+
+        该回执只作用于当前流：不发 GOAWAY、不断连接，同连接其他流继续
+        按各自结果回执。若连错误回执都无法写出（ socket 已坏），返回
+        ``close-hard`` 让连接循环收尾。
+        """
+        payload = {
+            "ok": False,
+            "accepted": False,
+            "committed": False,
+            "ledger_status": "commit_failed",
+            **error.to_dict(),
+            "generation": self.ledger.generation,
+            "batch_id": batch_id,
+            "item_id": item_id,
+            "stream_id": stream_id,
+            "body_bytes": body_bytes,
+            "hint": "该流未入账；故障解除后可用相同 batch_id/item_id 安全重交",
+        }
+        try:
+            self._send_json(
+                conn,
+                sock,
+                stream_id,
+                UNCOMMITTED_STATUS,
+                payload,
+                extra_headers=[
+                    ("x-ledger-committed", "0"),
+                    ("x-retryable", "1" if error.retryable else "0"),
+                    ("x-error-code", "LEDGER_COMMIT_FAILED"),
+                ],
+            )
+        except OSError as exc:
+            log.warning(
+                "send uncommitted receipt on stream %s failed: %r",
+                stream_id,
+                exc,
+            )
+            return "close-hard"
+        log.info(
+            "stream %s item=%s -> HTTP %s uncommitted receipt (retryable=%s)",
+            stream_id,
+            item_id,
+            UNCOMMITTED_STATUS,
+            error.retryable,
+        )
         return None
 
     def _send_goaway_and_close(
@@ -322,6 +473,8 @@ class H2IngestServer:
         stream_id: int,
         status: int,
         obj: dict[str, Any],
+        *,
+        extra_headers: list[tuple[str, str]] | None = None,
     ) -> None:
         payload = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode(
             "utf-8"
@@ -332,6 +485,8 @@ class H2IngestServer:
             ("content-length", str(len(payload))),
             ("x-ledger-id", str(obj.get("ledger_id", ""))),
         ]
+        if extra_headers:
+            headers.extend(extra_headers)
         conn.send_headers(stream_id, headers, end_stream=False)
         conn.send_data(stream_id, payload, end_stream=True)
         self._flush(conn, sock)

@@ -8,15 +8,17 @@ from typing import Any, Sequence
 from .models import MAX_INITIAL_BATCH_BYTES, ItemIn, ScenarioSpec
 
 # 状态码（稳定契约，示例脚本/CI 可按字符串判断）
-STATUS_ACKNOWLEDGED = "acknowledged"          # 已收到回执，结果保留
-STATUS_PENDING = "pending_verification"      # 待核对
+STATUS_ACKNOWLEDGED = "acknowledged"          # 已收到 2xx 回执，结果保留
+STATUS_PENDING = "pending_verification"      # 无回执：待核对（可能已入账）
+STATUS_LEDGER_FAILED = "ledger_submit_failed"  # 网关明确回“未入账”失败回执，可重试
 STATUS_RESENT = "resent"                     # 已走新连接补送并收到回执
 STATUS_BUDGET_DEFERRED = "budget_deferred"   # 预算装不下，单列供 CI 补交
 STATUS_RESEND_FAILED = "resend_failed"        # 补送已发送但未拿到回执/连接失败
 
 STATUS_LABELS_ZH = {
     STATUS_ACKNOWLEDGED: "已收到回执，结果保留",
-    STATUS_PENDING: "待核对",
+    STATUS_PENDING: "无回执，待核对",
+    STATUS_LEDGER_FAILED: "入账提交失败，网关明确未入账，可重试",
     STATUS_RESENT: "已按预算补送并收到新回执",
     STATUS_BUDGET_DEFERRED: "预算不足，单列供 CI 补交",
     STATUS_RESEND_FAILED: "补送失败，需 CI 重试/核对",
@@ -26,6 +28,9 @@ REASON_RECEIPT = "receipt_received"
 REASON_GOAWAY_ABOVE_LAST = "stream_above_goaway_last_stream_id"
 REASON_NO_GOAWAY = "no_goaway_received"
 REASON_STREAM_AT_OR_BELOW_LAST = "unconfirmed_stream_at_or_below_goaway_last"
+# 网关在该流上回了结构化的未入账回执（HTTP 5xx + committed=false），
+# 与“连接断了、根本没有回执”的 pending_verification 严格区分。
+REASON_LEDGER_UNCOMMITTED = "gateway_explicit_uncommitted_receipt"
 
 
 def utf8_bytes(text: str) -> int:
@@ -50,7 +55,11 @@ def validate_initial_batch(items: Sequence[ItemIn]) -> int:
     return total
 
 
-def build_arm_payload(scenario: ScenarioSpec, n_items: int) -> dict[str, Any]:
+def build_arm_payload(
+    scenario: ScenarioSpec,
+    n_items: int,
+    items: Sequence[ItemIn] | None = None,
+) -> dict[str, Any]:
     """把场景参数翻译成网关 /admin/fault/arm 的请求体。"""
     payload: dict[str, Any] = {"mode": scenario.mode}
     if scenario.mode == "hold_goaway":
@@ -72,7 +81,59 @@ def build_arm_payload(scenario: ScenarioSpec, n_items: int) -> dict[str, Any]:
                 f"drop_after_index={idx} 超出 items 范围 0..{n_items - 1}"
             )
         payload["drop_after_stream_id"] = client_stream_id(idx)
+    elif scenario.mode == "ledger_fail":
+        # 优先按显式 item_id 定位；否则按 fail_index（默认第 2 项）。
+        item_id = scenario.fail_item_id
+        idx = scenario.fail_index if scenario.fail_index is not None else 1
+        if item_id is None and items is not None:
+            if idx >= n_items:
+                raise ValueError(
+                    f"fail_index={idx} 超出 items 范围 0..{n_items - 1}"
+                )
+            item_id = items[idx].item_id
+        if item_id is not None:
+            payload["ledger_fail_item_id"] = item_id
+        # 同时给流号选择器，双保险（流号约定 2*index+1）。
+        if idx < n_items:
+            payload["ledger_fail_stream_id"] = client_stream_id(idx)
+        elif items is None and scenario.fail_index is None:
+            payload["ledger_fail_stream_id"] = client_stream_id(min(1, n_items - 1))
     return payload
+
+
+def detect_uncommitted_failure(
+    rec: Any, receipt_obj: Any
+) -> dict[str, Any] | None:
+    """识别网关门上的“明确未入账回执”。
+
+    返回结构化失败信息；若该流拿到的是 2xx、没有完整响应、或响应体不带
+    未入账标记，则返回 None（调用方再走 GOAWAY/无回执判定）。
+    """
+    if rec is None or getattr(rec, "status", None) is None:
+        return None
+    if not getattr(rec, "ended", False):
+        return None
+    status = int(rec.status)
+    if 200 <= status < 300:
+        return None
+    body = receipt_obj if isinstance(receipt_obj, dict) else None
+    if body is None:
+        return None
+    explicit = (
+        body.get("committed") is False
+        or body.get("ledger_status") == "commit_failed"
+        or body.get("error_code") == "LEDGER_COMMIT_FAILED"
+    )
+    if not explicit:
+        return None
+    return {
+        "http_status": status,
+        "error_code": body.get("error_code") or "LEDGER_COMMIT_FAILED",
+        "retryable": bool(body.get("retryable", True)),
+        "attempts": body.get("attempts"),
+        "error": body.get("error") or body.get("message") or f"gateway HTTP {status}",
+        "body": body,
+    }
 
 
 @dataclass
